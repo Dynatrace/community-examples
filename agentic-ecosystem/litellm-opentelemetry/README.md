@@ -12,7 +12,7 @@ With this integration, you can:
 - Analyze provider, model, token usage, and cost per request in Dynatrace AI Observability. Dynatrace recognizes the GenAI attributes on LiteLLM spans.
 - Set SLOs and alerts on latency, error rate, or cost per model, using the same metrics.
 
-![LiteLLM traces in Dynatrace AI Observability](litellm1.webp)
+![LiteLLM traces in Dynatrace AI Observability](litellm.webp)
 
 > **Validated version**
 > *Last validated: 12/1/2026*
