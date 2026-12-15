@@ -25,7 +25,7 @@ The workflow reads your tenant and reports. It does not change your metric inges
 
 ![Executive summary email](./screenshot-01-executive-summary-email.png)
 
-![Dashboard Metrics optimization candidates](./screenshot-02-dashboard.png)
+![Dashboard Optimize metrics ingest cost](./screenshot-02-dashboard.png)
 
 ## How it works
 
@@ -35,9 +35,9 @@ The workflow reads your tenant and reports. It does not change your metric inges
    - SLOs and anomaly detectors
    - the screens and topology of installed extensions, and the essential metrics of the cloud integrations that Dynatrace apps show
    - DQL queries executed in the last 30 days (optionally 60 or 90)
-3. **Classify.** Each metric is *Used*, *Used with unused dimensions*, or *Unused*.
-4. **Estimate.** For unused metrics and unused dimensions, it estimates the saving in series and in data points from the last 30 days.
-5. **Report.** It creates or updates the dashboard **Metrics optimization candidates** and emails a summary written by Dynatrace Intelligence.
+3. **Classify.** Each metric is *Used*, *Used with unused dimensions*, or *Unused*. A metric with no data points in the last 3 days is *No longer ingested*. It is left out of the cost reduction, because dropping it would save nothing now.
+4. **Estimate.** For unused metrics and unused dimensions, it estimates the cost reduction in series and in data points from the last 30 days.
+5. **Report.** It creates or updates the dashboard **Optimize metrics ingest cost** and emails a summary.
 
 The workflow reads every dashboard, notebook, workflow, SLO and anomaly detector, or stops with an error. If part of the reading fails (a very large notebook can run a step out of memory), that part is read again in smaller pieces. A notebook that cannot be read even on its own is skipped, and the report names it in an italic note, so that you can check it before you drop a metric that only it may use.
 
@@ -46,7 +46,7 @@ The workflow reads every dashboard, notebook, workflow, SLO and anomaly detector
 - A Dynatrace SaaS tenant with these apps:
   - **Workflows**: runs the workflow and sends the emails.
   - **Dashboards**: shows the results.
-  - **Dynatrace Assist**: writes the summary and opens the prompts behind the guidance links.
+  - **Dynatrace Assist**: opens the prompts behind the guidance links.
 - The workflow file `optimize-metrics-ingest-cost.workflow-template.yaml` in this folder.
 - A user who can run the workflow and who has the permissions listed in step 2 of [Setup](#setup). Some of them read other users' dashboards, notebooks, and workflows, so they need administrator-level access.
 
@@ -65,7 +65,6 @@ To set up the workflow
    | Run the queries | `storage:metrics:read`, `storage:system:read`, `storage:buckets:read` |
    | Write the usage metrics and the dashboard | `storage:metrics:write` (or `openpipeline:metrics:ingest`), `document:documents:write` |
    | Send the report and failure messages | `email:emails:send` |
-   | Write the AI summary | `davis-copilot:conversations:execute` |
    | Run the workflow | `app-engine:functions:run`, `automation:workflows:run` |
 
 3. Select **Workflow input** and scroll down to the **Workflow input and result** and **Default input** sections.
@@ -95,7 +94,7 @@ The workflow runs without changes except `emails.to`. These inputs change its be
 
 ## Use the results
 
-Every run gives you two things: an executive summary in your email, and the dashboard **Metrics optimization candidates** with the full list.
+Every run gives you two things: an executive summary in your email, and the dashboard **Optimize metrics ingest cost** with the full list.
 
 ### Executive summary
 
@@ -104,7 +103,7 @@ When a run finishes, the addresses in `emails.to` receive an email with the resu
 The email contains:
 
 - **The headline and two actions.** A *quick win*, which is dropping unused metrics, and *further savings*, which is removing unused dimensions from metrics that are otherwise used. Each has its share of data points.
-- **The three categories.** *Used* (keep), *Unused dimensions* (the metric is used, but some dimensions never are), and *Unused* (nothing uses the metric). For each: the number of metrics, their data points, and what you can save. The saving for unused dimensions is an estimate.
+- **The categories.** *Used* (keep), *Unused dimensions* (the metric is used, but some dimensions never are), *Unused* (nothing uses the metric), and, when there are such metrics, *No longer ingested* (no data points in the last 3 days, not counted in the cost reduction). For each: the number of metrics, their data points, and what you can save. The saving for unused dimensions is an estimate.
 - **Where the savings come from.** The sources and metric prefixes with the largest savings.
 - **A link to the dashboard.**
 - **Unused metrics, to drop first.** The 10 largest unused metrics and the share of data points that dropping them saves, with the Dynatrace Assist prompt to use for each one.
@@ -115,12 +114,13 @@ Savings are estimates from the last 30 days of data points. Check with the owner
 
 ### Dashboard
 
-The email links to the dashboard **Metrics optimization candidates**. The first run creates it, and later runs keep it and update it. Data points are from the last 30 days, and the timestamp tile shows the run whose data you see.
+The email links to the dashboard **Optimize metrics ingest cost**. The first run creates it, and later runs keep it and update it. The numbers are frozen at the latest run: data points are from the 30 days before it, so the dashboard matches the email, and the top tile shows when the run happened. Before the first run, the dashboard shows how to start the workflow, and the metrics are marked *Not analysed yet*. After a run, a metric that started later is also marked *Not analysed yet* until the next run.
 
-- **Summary tables** at the top show the metrics by status, by source, and by prefix, with the potential savings as a share of all data points.
-- **Filters** narrow the list: **Metric status**, **Metric source**, **Metric prefix**, **Cost center**, **Cost product**, **Metric key**, and **Executed queries window**. Enter your contracted price in **Metrics - Ingest & Process contracted price** to see the savings in USD.
-- **The Metrics table** has one row per metric: its source, data points, and status, where it is used (**Unified analysis**, the number of Dynatrace apps that show the metric, then **Dashboards**, **Notebooks**, **Workflows**, **SLOs**, **Anomaly detectors**, and **Query runs**), its unused dimensions, and its potential savings.
-- **AI Optimization guidance** is the last column of the table. Its links ask Dynatrace Assist to drop an unused metric, drop unused dimensions, or analyse cardinality.
+- **The top tile** shows the headline, the share by which you can reduce metrics ingest cost, the time of the latest run, and the table of the metrics by status, with the cost reduction as a share of all data points and, when you enter your price, in USD.
+- **Two charts** show the cost reduction by metric source and by metric prefix. Smaller entries are grouped as *Other*.
+- **Filters** narrow the list: **Metric status** (*Used*, *Unused dimensions*, *Unused*, *No longer ingested*, *Not analysed yet*), **Metric source**, **Metric prefix**, **Cost center**, **Cost product**, **Metric key**, and **Executed queries window**. Enter your contracted price in **Metrics - Ingest & Process contracted price** to see the savings in USD.
+- **The Metrics table** has one row per metric: its source, data points, and status, where it is used (**Unified analysis**, the number of Dynatrace apps that show the metric, then **Dashboards**, **Notebooks**, **Workflows**, **SLOs**, **Anomaly detectors**, and **Query runs**), its unused dimensions, and its potential cost reduction. You can sort by the two cost reduction columns.
+- **AI Optimization guidance** is the last column of the table. Its links ask Dynatrace Assist to drop an unused metric, drop unused dimensions, analyse cardinality, or, for a *No longer ingested* metric, check why it is not ingested. That prompt reads only the self-monitoring metric `dt.sfm.metrics.ingest.datapoints`, never the metric itself, so the check does not count as a use of the metric.
 
 If **Unused dimensions (distinct values)** shows a message instead of dimensions, the dimensions could not be listed for that metric. This happens when the metric has too many series or dimensions to read, when it had no data in the last hour, or when the run did not reach it in its time budget (the metrics with the most series come first). For these rows, use **Analyze cardinality**.
 
@@ -128,7 +128,7 @@ Review each recommendation before you apply a change to your tenant. Dropping a 
 
 ## What the workflow writes to your tenant
 
-- The dashboard **Metrics optimization candidates**.
+- The dashboard **Optimize metrics ingest cost**.
 - The custom metrics `custom.metrics_usage.*`, which the dashboard reads. A run writes about 11,000 data lines on a tenant with 1,000 billable metrics.
 - The emails to the addresses in `emails.to`.
 
@@ -136,9 +136,8 @@ Review each recommendation before you apply a change to your tenant. Dropping a 
 
 | Situation | What happens |
 |---|---|
-| A permission is missing | The first task, `check_permissions`, stops the run with an error that lists the missing permissions, and sends an email with the same text. Nothing is analysed. It cannot test `email:emails:send` and `davis-copilot:conversations:execute`. |
+| A permission is missing | The first task, `check_permissions`, stops the run with an error that lists the missing permissions, and sends an email with the same text. Nothing is analysed. It cannot test `email:emails:send`. |
 | No email permission | No email can be sent. Look at the run in the Workflows app. |
-| No AI permission, or the AI step fails | The report is still sent, with a template summary instead of the AI text. |
 | A step fails | The run ends in Error, and an email names the failed stage and the reason. |
 | Part of the reading of dashboards, notebooks or workflows fails | The failed part is read again in smaller pieces, and the report is still sent. A notebook that cannot be read even alone is skipped and named in an italic note at the end of the email. If more than 5 parts fail, the run stops with an email. |
 | You need to find out why a run failed or came close to a limit | Open the run in the Workflows app and read the log of the failed step. `read_history` logs a range check before each part of the query history; `query_history` and `classify` log how near the run came to each limit (for example "different metric and dimension pairs 2%"). |
