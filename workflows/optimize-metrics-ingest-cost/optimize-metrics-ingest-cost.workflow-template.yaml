@@ -530,8 +530,12 @@ tasks:
          */
         // Peak memory is pages in flight x page size (a page holds the full definitions, scripts included). A tenant with thousands of large workflows ran the plan out of
         // memory at 4 x 100; the account team ran 25 per page successfully (final62: 2 x 50, the same 100 definitions in flight at most).
-        const WORKFLOW_PAGE_SIZES = [50, 49, 47];
+        // The last try reads pages of 100, one page at a time (final76): on a tenant with 102 workflows the platform returned pages of 50, 49, 47 and 25 with the same
+        // four ids twice and four ids never (the sort is ignored there, and the fault sits at row 50, about where the platform seems to cut its internal blocks), while
+        // one page of 100 returned every id. One page of 100 in flight is the same 100 definitions as 2 x 50, and the try only runs after the three small ones failed.
+        const WORKFLOW_PAGE_SIZES = [50, 49, 47, 100];
         const WORKFLOW_CONCURRENCY = 2;
+        const WORKFLOW_BIG_PAGE = 100; // pages of this size are read one at a time
         const heapMb = () => { try { return `${Math.round(process.memoryUsage().heapUsed / 1048576)} MB`; } catch { return "n/a"; } };
         async function listAllWorkflowIds() {
           let sort = "id";
@@ -561,7 +565,7 @@ tasks:
             LISTING = { what: "workflows", total, read: () => pos.size };
             const offsets = [];
             for (let o = size; o < total; o += size) offsets.push(o);
-            await pmap(offsets, WORKFLOW_CONCURRENCY, async (offset) => {
+            await pmap(offsets, size >= WORKFLOW_BIG_PAGE ? 1 : WORKFLOW_CONCURRENCY, async (offset) => {
               planGuard();
               const page = await getPage(offset, size);
               rows += page.results.length;
@@ -588,7 +592,7 @@ tasks:
               return [...united];
             }
           }
-          throw Object.assign(new Error("The list of workflows did not add up to its total after 3 tries."), {
+          throw Object.assign(new Error(`The list of workflows did not add up to its total after ${WORKFLOW_PAGE_SIZES.length} tries.`), {
             concrete: true,
             facts: [
               ...tries.map((t, i) => `Try ${i + 1}: ${fmtNum(t.rows)} rows read in ${t.pages} pages, ${fmtNum(t.different)} different${t.rows > t.different ? ` (${fmtNum(t.rows - t.different)} repeated)` : ""}, platform total ${fmtNum(t.total)} before and ${fmtNum(t.after)} after, page size ${t.size}${t.repeated.length ? `; repeated: ${t.repeated.map((r) => `${r[0]} at rows ${r[1] + 1} and ${r[2] + 1}`).join("; ")}` : ""}`),
@@ -3647,7 +3651,11 @@ tasks:
         //    which is expanded to the billable keys) is shown by the app the screens declare (`target.app`). Screens that declare no app (the older format) are shown
         //    by Infrastructure & Operations. An extension whose screens use database entity types (`DB_*`) is also shown by the Databases app.
         //  - One metric counts once per app, however many extensions feature it.
-        //  - Not read: dashboards and alert templates shipped in a package (dashboards and anomaly detectors are read by the other tasks), declared metric lists.
+        //  - A topology `$prefix(...)` credits a metric only when the extension can really show it (Unified analysis fix of 2026-12-17). A collector extension (it has a data
+        //    collection section such as `jmx`, `prometheus` or `sqlMySql`, and no sign that it supports OpenTelemetry) that lists its metrics does not credit a key that its list
+        //    does not contain: a `kafka.*` key that arrives through OpenTelemetry is not shown by the Kafka collector. Display-only extensions (no collection section), extensions that
+        //    also support OpenTelemetry, and collectors without any metric list keep the credit. A screen or `$eq(...)` that names the exact key always credits it.
+        //  - Not read: dashboards and alert templates shipped in a package (dashboards and anomaly detectors are read by the other tasks).
         //  - A package that cannot be read stops the slice, and with it the run, and the message says which extension, which part failed (the active version, the download, the unpacking), how many tries, how long, and the platform's own words: a metric that an app shows must never be reported as unused because a read failed.
         import { extensions_2_0Client as extensionsClient } from "@dynatrace-sdk/client-classic-environment-v2";
         import { queryExecutionClient } from "@dynatrace-sdk/client-query";
@@ -3673,6 +3681,12 @@ tasks:
         const DEFAULT_APP = "dynatrace.infraops"; // screens that name no app
         const DATABASE_APP = "dynatrace.database.overview";
         const CLOUD_SECTIONS = ["aws", "azure", "googleCloud"];
+        // top-level sections of extension.yaml that collect data themselves (official extension schema, release 1.351.0). A new section that is on no list is logged and the extension keeps its credit.
+        const COLLECTOR_SECTIONS = ["jmx", "prometheus", "sqlOracle", "sqlServer", "sqlPostgres", "sqlMySql", "sqlSnowflake", "sqlHana", "sqlDb2", "jdbc", "snmp", "snmptraps", "wmi", "python", "pmi", "gcp", "logMetrics", "logMetrics_LQL", "logMetrics_DQL"];
+        // all the top-level sections of the schema, and `metadata` (not in the public schema, but custom extensions carry it); a section that is on no list is logged (an extension with an unlisted section is read as it is)
+        const KNOWN_SECTIONS = new Set([...COLLECTOR_SECTIONS, ...CLOUD_SECTIONS, "actions", "alertTemplates", "alerts", "allowedActivationContext", "author", "dashboards", "documents", "elevatedPrivilegesRequired", "featureSetsMetadata", "keywords", "logEvents", "logProcessingRules", "logProcessingRules_DQL", "logProcessingRules_LQL", "metadata", "metrics", "minDynatraceVersion", "minEECVersion", "name", "openpipeline", "processes", "prometheusMetrics", "requirements", "screens", "topology", "vars", "version"]);
+        const OTEL_SIGN = /oTelDocumentationLink|\botel\b|opentelemetry/i; // soft sign: there is no official marker yet
+        const SUFFIXES = ["_bucket", "_count", "_sum", "_total"];
         const CONCURRENCY = 3; // packages are read three at a time: the largest one is 22 MB, which is held in memory with its unpacked parts
         const STOP_MS = 100000; // the task may run 120 s; no package is started after this
         const ATTEMPTS = 3;
@@ -3785,6 +3799,55 @@ tasks:
           return found;
         }
 
+        /** the metric keys that an extension declares: the top-level `metrics:` and `prometheusMetrics:` sections, and every `metrics:` list inside a collector section */
+        function declaredKeys(sec) {
+          const found = new Set();
+          const keyLine = /^\s*(?:- )?key:\s*["']?([A-Za-z_][\w.\-]*)/;
+          for (const name of ["metrics", "prometheusMetrics"]) {
+            for (const line of (sec[name] ?? "").split("\n")) {
+              const k = keyLine.exec(line);
+              if (k) found.add(k[1]);
+            }
+          }
+          for (const name of COLLECTOR_SECTIONS) {
+            if (!sec[name]) continue;
+            const lines = sec[name].split("\n");
+            for (let i = 0; i < lines.length; i++) {
+              const head = /^(\s*)metrics:\s*$/.exec(lines[i]);
+              if (!head) continue;
+              const indent = head[1].length;
+              let j = i + 1;
+              for (; j < lines.length; j++) {
+                const ln = lines[j];
+                const cur = ln.length - ln.trimStart().length;
+                if (ln.trim() && !(cur > indent || (cur === indent && ln.trimStart().startsWith("- ")))) break;
+                const k = keyLine.exec(ln);
+                if (k) found.add(k[1]);
+              }
+              i = j - 1;
+            }
+          }
+          return found;
+        }
+
+        /** is the key in the declared list? The endings _bucket, _count, _sum and _total of a histogram or counter are ignored on either side. */
+        function isListed(key, declared) {
+          const stripped = (k) => {
+            let c = k;
+            for (let i = 0; i < 2; i++) {
+              const s = SUFFIXES.find((x) => c.endsWith(x));
+              if (!s) break;
+              c = c.slice(0, -s.length);
+            }
+            return c;
+          };
+          if (declared.has(key)) return true;
+          const base = stripped(key);
+          if (declared.has(base) || declared.has(`${base}_total`)) return true;
+          for (const d of declared) if (stripped(d) === base) return true;
+          return false;
+        }
+
         /** the apps and the featured billable keys of one package */
         async function readPackage(bytes, keys) {
           const outer = await readZip(bytes);
@@ -3794,7 +3857,7 @@ tasks:
           const yaml = new TextDecoder().decode(await inner.get("extension.yaml"));
           const sec = sections(yaml);
           const cloudSection = CLOUD_SECTIONS.find((s) => sec[s]);
-          if (cloudSection) return { kind: "cloud", apps: [CLOUD_APP], featured: essentialKeys(sec[cloudSection], keys) };
+          if (cloudSection) return { kind: "cloud", apps: [CLOUD_APP], featured: essentialKeys(sec[cloudSection], keys), evidence: { kind: "cloud", sections: [cloudSection], listed: 0, byName: 0, byPrefix: 0, refusedKeys: 0, noList: false, unknown: [] } };
 
           const declared = new Set();
           let database = false;
@@ -3814,11 +3877,29 @@ tasks:
           for (const k of tokensIn(topology, keys)) featured.add(k);
           const prefixes = [...topology.matchAll(/\$prefix\(([^)]+)\)/g)].map((m) => m[1]);
           const exact = [...topology.matchAll(/\$eq\(([^)]+)\)/g)].map((m) => m[1]);
-          for (const key of keys) if (prefixes.some((p) => key.startsWith(p))) featured.add(key);
           for (const k of exact) if (keys.has(k)) featured.add(k);
+          // a prefix credits a key that no screen or exact rule names only if the extension can really show it
+          const collectorSections = COLLECTOR_SECTIONS.filter((s) => sec[s]);
+          const otel = OTEL_SIGN.test(yaml);
+          const list = declaredKeys(sec);
+          const strict = collectorSections.length > 0 && !otel && list.size > 0; // a collector that lists its metrics
+          const kindOf = collectorSections.length === 0 ? "display-only" : otel ? "collector and OpenTelemetry" : "collector";
+          let byName = featured.size;
+          let byPrefix = 0;
+          let refusedKeys = 0;
+          for (const key of keys) {
+            if (featured.has(key) || !prefixes.some((p) => key.startsWith(p))) continue;
+            if (strict && !isListed(key, list)) {
+              refusedKeys++;
+              continue;
+            }
+            featured.add(key);
+            byPrefix++;
+          }
+          const unknown = Object.keys(sec).filter((n) => !KNOWN_SECTIONS.has(n));
           const apps = declared.size ? [...declared] : [DEFAULT_APP];
           if (database && !apps.includes(DATABASE_APP)) apps.push(DATABASE_APP);
-          return { kind: "extension", apps, featured };
+          return { kind: "extension", apps, featured, evidence: { kind: kindOf, sections: collectorSections, listed: list.size, byName, byPrefix, refusedKeys, noList: collectorSections.length > 0 && !otel && list.size === 0, unknown } };
         }
 
         async function listInstalled() {
@@ -3922,6 +4003,14 @@ tasks:
             }
           };
           await Promise.all(Array.from({ length: Math.min(CONCURRENCY, mine.length) }, worker));
+          for (const r of [...done].sort((a, b) => (a.name < b.name ? -1 : 1))) {
+            const e = r.evidence;
+            if (!e) continue;
+            const refused = e.refusedKeys ? `, ${e.refusedKeys} prefix credits refused (the extension does not list these metrics)` : "";
+            const fallback = e.noList ? ", no metric list: keeps its prefix credits" : "";
+            console.log(`read_extensions: ${r.name} ${r.version}: ${e.kind}${e.sections.length ? ` (${e.sections.join(", ")})` : ""}, ${e.listed} metrics listed, ${r.featured.size} analysed metrics credited${e.byName || e.byPrefix ? ` (${e.byName} by name, ${e.byPrefix} by prefix)` : ""}${refused}${fallback}`);
+            if (e.unknown.length) console.log(`read_extensions: ${r.name}: top-level sections that are on no list (kept as they are): ${e.unknown.join(", ")}`);
+          }
           const slowest = [...done].sort((a, b) => b.size - a.size)[0];
           console.log(`read_extensions: ${label} done: ${done.length} read, ${notActive} not active, ${failed.length} failed, ${secondsSince(t0)} s${slowest ? `, largest package ${slowest.name} ${fmtBytes(slowest.size)}` : ""}`);
           if (failed.length) {
@@ -3964,11 +4053,10 @@ tasks:
             notActive,
             billableKeys: keys.size,
             apps,
-            perExtension: done.sort((a, b) => (a.name < b.name ? -1 : 1)).map((r) => ({ name: r.name, version: r.version, kind: r.kind, apps: r.apps, featured: r.featured.size, kb: Math.round(r.size / 1024) })),
+            perExtension: done.sort((a, b) => (a.name < b.name ? -1 : 1)).map((r) => ({ name: r.name, version: r.version, kind: r.kind, apps: r.apps, featured: r.featured.size, refused: r.evidence ? r.evidence.refusedKeys : 0, kb: Math.round(r.size / 1024) })),
             seconds: secondsSince(t0),
           };
         }
-
   classify:
     name: classify
     position:
